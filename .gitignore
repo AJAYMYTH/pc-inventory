@@ -1,0 +1,18 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+
+# Generated personal PC inventory exports (may include local paths & installed app lists)
+exports/
+pc-inventory.html
+pc-inventory.json
+pc-inventory.csv
+pc-inventory.md
+inventory.*
