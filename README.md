@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" alt="pc-inventory logo" width="128" />
+</p>
+
 # PC Inventory Tool (`pc-inventory`)
 
 A zero-dependency Python CLI tool for **Windows, macOS, and Linux** that lists and exports:

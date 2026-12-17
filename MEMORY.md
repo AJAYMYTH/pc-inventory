@@ -14,6 +14,7 @@ A zero-dependency cross-platform Python CLI tool (`pc_inventory.py`) for **Windo
 ## Project Architecture
 - `pc_inventory.py` — Main CLI entrypoint, OS-specific program & icon collectors, cross-platform MCP/skill collectors, filter/grouping logic, formatters (`table`, `json`, `markdown`, `csv`, `html`), and `--bundle-dir` multi-format export.
 - `pc-inventory.cmd` — Windows batch launcher invoking `python pc_inventory.py %*`.
+- `assets/logo.png` — 512x512 project logo featured in `README.md`.
 - `tests/test_pc_inventory.py` — Unit test suite (11 tests covering Windows, macOS, and Linux parsing/collection/export).
 - `exports/` — Bundled output directory (`pc-inventory.html`, `pc-inventory.json`, `pc-inventory.csv`, `pc-inventory.md`), git-ignored by default.
 
