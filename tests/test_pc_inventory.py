@@ -1,5 +1,6 @@
 import json
 import pathlib
+import plistlib
 import sys
 import tempfile
 import unittest
@@ -217,6 +218,80 @@ description: >-
                 f = out_dir / fname
                 self.assertTrue(f.is_file(), f"Missing {fname}")
                 self.assertGreater(f.stat().st_size, 0)
+
+    def test_macos_app_bundle_and_mcp_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp)
+            app_dir = home / "Applications" / "Sample.app"
+            res_dir = app_dir / "Contents" / "Resources"
+            res_dir.mkdir(parents=True)
+            (res_dir / "AppIcon.icns").write_bytes(b"icns")
+            with (app_dir / "Contents" / "Info.plist").open("wb") as fh:
+                plistlib.dump(
+                    {
+                        "CFBundleDisplayName": "Sample App",
+                        "CFBundleShortVersionString": "2.1.0",
+                        "CFBundleIdentifier": "com.example.sample",
+                        "CFBundleIconFile": "AppIcon",
+                    },
+                    fh,
+                )
+            entry = pc_inventory.parse_macos_app_bundle(app_dir)
+            self.assertIsNotNone(entry)
+            assert entry is not None
+            self.assertEqual(entry.name, "Sample App")
+            self.assertEqual(entry.version, "2.1.0")
+            self.assertEqual(entry.publisher, "com.example.sample")
+            self.assertTrue(entry.icon_hint.endswith("AppIcon.icns"))
+
+            # macOS Application Support & Linux XDG MCP configs
+            mac_claude = home / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"
+            mac_claude.parent.mkdir(parents=True)
+            mac_claude.write_text(json.dumps({"mcpServers": {"mac-srv": {"command": "node"}}}), encoding="utf-8")
+
+            linux_code = home / ".config" / "VSCodium" / "User" / "mcp.json"
+            linux_code.parent.mkdir(parents=True)
+            linux_code.write_text(json.dumps({"servers": {"linux-srv": {"url": "https://mcp.example.com"}}}), encoding="utf-8")
+
+            mcps = pc_inventory.collect_mcps(home)
+            self.assertEqual({m.name for m in mcps}, {"mac-srv", "linux-srv"})
+
+    def test_linux_desktop_icons_and_distro_package_parsers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp)
+            desktop = home / "firefox.desktop"
+            desktop.write_text(
+                "[Desktop Entry]\nType=Application\nName=Firefox\nIcon=firefox\nCategories=Network;WebBrowser;\n",
+                encoding="utf-8",
+            )
+            hidden_desktop = home / "hidden.desktop"
+            hidden_desktop.write_text(
+                "[Desktop Entry]\nType=Application\nName=Hidden\nNoDisplay=true\n",
+                encoding="utf-8",
+            )
+            parsed = pc_inventory.parse_desktop_entry(desktop)
+            self.assertIsNotNone(parsed)
+            assert parsed is not None
+            self.assertEqual(parsed.name, "Firefox")
+            self.assertEqual(parsed.icon_hint, "firefox")
+            self.assertIsNone(pc_inventory.parse_desktop_entry(hidden_desktop))
+
+            icon_path = home / ".local" / "share" / "icons" / "hicolor" / "scalable" / "apps" / "firefox.svg"
+            icon_path.parent.mkdir(parents=True)
+            icon_path.write_text("<svg></svg>", encoding="utf-8")
+            self.assertEqual(pc_inventory.resolve_linux_icon_file("firefox", home=home), icon_path)
+
+        dpkg = pc_inventory.parse_distro_packages_output("dpkg-query", "git\t1:2.43.0-1\tUbuntu Developers\n")
+        rpm = pc_inventory.parse_distro_packages_output("rpm", "zsh\t5.9-1.fc40\tFedora Project\n")
+        pacman = pc_inventory.parse_distro_packages_output("pacman", "neovim 0.10.2-1\n")
+        apk = pc_inventory.parse_distro_packages_output("apk", "curl-8.9.1-r0\n")
+        xbps = pc_inventory.parse_distro_packages_output("xbps-query", "ii ripgrep-14.1.0_1 Fast search\n")
+
+        self.assertEqual((dpkg[0].name, dpkg[0].version, dpkg[0].source), ("git", "1:2.43.0-1", "Linux (dpkg-query)"))
+        self.assertEqual((rpm[0].name, rpm[0].source), ("zsh", "Linux (rpm)"))
+        self.assertEqual((pacman[0].name, pacman[0].version), ("neovim", "0.10.2-1"))
+        self.assertEqual((apk[0].name, apk[0].version), ("curl", "8.9.1-r0"))
+        self.assertEqual((xbps[0].name, xbps[0].version), ("ripgrep", "14.1.0_1"))
 
 
 if __name__ == "__main__":

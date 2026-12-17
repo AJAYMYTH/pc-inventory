@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-PC Inventory Tool for Windows.
+Cross-Platform PC Inventory Tool (Windows, macOS, Linux).
 
-Lists:
-1. Installed Programs (Windows Registry + optional Microsoft Store apps & CLI tools)
+Lists and exports:
+1. Installed Programs (Windows Registry/Store, macOS .app/Homebrew, Linux .desktop/Flatpak/Snap/AppImage/distro packages, plus optional global CLI packages)
 2. Installed Skills across AI agents & plugins (.agents, Gemini/Antigravity, Claude, Codex, Cursor, Copilot, OpenCode, Junie, MiniMax, and optional workspace)
 3. Configured MCP Servers across AI agents, IDEs, desktop apps, and enabled plugins (with secrets redacted)
 """
@@ -18,10 +18,12 @@ import io
 import json
 import os
 import pathlib
+import plistlib
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -255,7 +257,7 @@ def collect_store_programs() -> list[ProgramEntry]:
 def _resolve_appdata(home: pathlib.Path, appdata: pathlib.Path | None = None) -> pathlib.Path | None:
     if appdata is not None:
         return appdata
-    if home == pathlib.Path.home():
+    if sys.platform == "win32" and home == pathlib.Path.home():
         env_appdata = os.environ.get("APPDATA", "")
         if env_appdata:
             return pathlib.Path(env_appdata)
@@ -263,11 +265,61 @@ def _resolve_appdata(home: pathlib.Path, appdata: pathlib.Path | None = None) ->
     return candidate if candidate.is_dir() else None
 
 
+def _resolve_user_config_dirs(home: pathlib.Path, appdata: pathlib.Path | None = None) -> list[tuple[str, pathlib.Path]]:
+    """Return platform-appropriate IDE/desktop config roots for Windows, macOS, and Linux."""
+    dirs: list[tuple[str, pathlib.Path]] = []
+    resolved_appdata = _resolve_appdata(home, appdata)
+    if resolved_appdata:
+        dirs.append(("appdata", resolved_appdata))
+
+    mac_app_support = home / "Library" / "Application Support"
+    if mac_app_support.is_dir():
+        dirs.append(("macos", mac_app_support))
+
+    xdg_env = os.environ.get("XDG_CONFIG_HOME", "") if home == pathlib.Path.home() else ""
+    xdg_cfg = pathlib.Path(xdg_env) if xdg_env else (home / ".config")
+    if xdg_cfg.is_dir():
+        dirs.append(("linux-xdg", xdg_cfg))
+    return dirs
+
+
+def _scan_node_modules_dir(npm_root: pathlib.Path, source_label: str) -> list[ProgramEntry]:
+    entries: list[ProgramEntry] = []
+    if not npm_root.is_dir():
+        return entries
+    for pkg_dir in sorted(npm_root.iterdir()):
+        if pkg_dir.name.startswith(".") or not pkg_dir.is_dir():
+            continue
+        if pkg_dir.name.startswith("@"):
+            for scoped_dir in sorted(pkg_dir.iterdir()):
+                if scoped_dir.name.startswith(".") or not scoped_dir.is_dir():
+                    continue
+                pkg = _read_json(scoped_dir / "package.json")
+                if isinstance(pkg, dict):
+                    entries.append(ProgramEntry(
+                        name=str(pkg.get("name") or f"{pkg_dir.name}/{scoped_dir.name}"),
+                        version=str(pkg.get("version") or ""),
+                        source=source_label,
+                        location=str(scoped_dir),
+                    ))
+        else:
+            pkg = _read_json(pkg_dir / "package.json")
+            if isinstance(pkg, dict):
+                entries.append(ProgramEntry(
+                    name=str(pkg.get("name") or pkg_dir.name),
+                    version=str(pkg.get("version") or ""),
+                    source=source_label,
+                    location=str(pkg_dir),
+                ))
+    return entries
+
+
 def collect_cli_packages(home: pathlib.Path, appdata: pathlib.Path | None = None) -> list[ProgramEntry]:
     """Collect globally installed CLI tools/packages from common developer ecosystems."""
     entries: list[ProgramEntry] = []
+    resolved_appdata = _resolve_appdata(home, appdata)
 
-    # Cargo crates (~/.cargo/.crates.toml or .crates2.json)
+    # Cargo crates (~/.cargo/.crates.toml)
     cargo_toml = _read_toml(home / ".cargo" / ".crates.toml")
     if cargo_toml and isinstance(cargo_toml.get("v1"), dict):
         for pkg_key in cargo_toml["v1"]:
@@ -276,46 +328,35 @@ def collect_cli_packages(home: pathlib.Path, appdata: pathlib.Path | None = None
             version = parts[1] if len(parts) > 1 else ""
             entries.append(ProgramEntry(name=name, version=version, source="CLI (cargo)", location=str(home / ".cargo" / "bin")))
 
-    # Scoop apps (~/scoop/apps)
+    # Scoop apps (~/scoop/apps, Windows)
     scoop_apps = home / "scoop" / "apps"
     if scoop_apps.is_dir():
         for app_dir in sorted(scoop_apps.iterdir()):
             if not app_dir.is_dir() or app_dir.name.lower() == "scoop":
                 continue
-            current = app_dir / "current" / "manifest.json"
-            manifest = _read_json(current)
+            manifest = _read_json(app_dir / "current" / "manifest.json")
             ver = str(manifest.get("version") or "") if isinstance(manifest, dict) else ""
             entries.append(ProgramEntry(name=app_dir.name, version=ver, source="CLI (scoop)", location=str(app_dir)))
 
-    # Global npm packages (%APPDATA%/npm/node_modules)
-    resolved_appdata = _resolve_appdata(home, appdata)
+    # Global npm packages across Windows, macOS, and Linux
+    npm_roots: list[pathlib.Path] = []
     if resolved_appdata:
-        npm_root = resolved_appdata / "npm" / "node_modules"
-        if npm_root.is_dir():
-            for pkg_dir in sorted(npm_root.iterdir()):
-                if pkg_dir.name.startswith(".") or not pkg_dir.is_dir():
-                    continue
-                if pkg_dir.name.startswith("@"):
-                    for scoped_dir in sorted(pkg_dir.iterdir()):
-                        if scoped_dir.name.startswith(".") or not scoped_dir.is_dir():
-                            continue
-                        pkg = _read_json(scoped_dir / "package.json")
-                        if isinstance(pkg, dict):
-                            entries.append(ProgramEntry(
-                                name=str(pkg.get("name") or f"{pkg_dir.name}/{scoped_dir.name}"),
-                                version=str(pkg.get("version") or ""),
-                                source="CLI (npm -g)",
-                                location=str(scoped_dir),
-                            ))
-                else:
-                    pkg = _read_json(pkg_dir / "package.json")
-                    if isinstance(pkg, dict):
-                        entries.append(ProgramEntry(
-                            name=str(pkg.get("name") or pkg_dir.name),
-                            version=str(pkg.get("version") or ""),
-                            source="CLI (npm -g)",
-                            location=str(pkg_dir),
-                        ))
+        npm_roots.append(resolved_appdata / "npm" / "node_modules")
+    for unix_npm in (
+        home / ".npm-global" / "lib" / "node_modules",
+        home / ".local" / "lib" / "node_modules",
+        pathlib.Path("/opt/homebrew/lib/node_modules"),
+        pathlib.Path("/usr/local/lib/node_modules"),
+        pathlib.Path("/usr/lib/node_modules"),
+    ):
+        if unix_npm.is_dir():
+            npm_roots.append(unix_npm)
+    seen_npm: set[str] = set()
+    for nr in npm_roots:
+        for entry in _scan_node_modules_dir(nr, "CLI (npm -g)"):
+            if entry.name not in seen_npm:
+                seen_npm.add(entry.name)
+                entries.append(entry)
 
     # Global bun packages (~/.bun/install/global/package.json)
     bun_pkg = _read_json(home / ".bun" / "install" / "global" / "package.json")
@@ -328,7 +369,7 @@ def collect_cli_packages(home: pathlib.Path, appdata: pathlib.Path | None = None
                 location=str(home / ".bun" / "install" / "global"),
             ))
 
-    # uv tools (~/.local/share/uv/tools or %APPDATA%/uv/tools)
+    # uv tools
     uv_candidates = [home / ".local" / "share" / "uv" / "tools"]
     if resolved_appdata:
         uv_candidates.append(resolved_appdata / "uv" / "tools")
@@ -338,9 +379,16 @@ def collect_cli_packages(home: pathlib.Path, appdata: pathlib.Path | None = None
                 if tool_dir.is_dir():
                     entries.append(ProgramEntry(name=tool_dir.name, source="CLI (uv tool)", location=str(tool_dir)))
 
-    # Chocolatey packages (C:\ProgramData\chocolatey\lib)
+    # pipx venvs (~/.local/share/pipx/venvs or ~/.local/pipx/venvs)
+    for pipx_dir in (home / ".local" / "share" / "pipx" / "venvs", home / ".local" / "pipx" / "venvs"):
+        if pipx_dir.is_dir():
+            for venv_dir in sorted(pipx_dir.iterdir()):
+                if venv_dir.is_dir():
+                    entries.append(ProgramEntry(name=venv_dir.name, source="CLI (pipx)", location=str(venv_dir)))
+
+    # Chocolatey packages (Windows)
     choco_lib = pathlib.Path(os.environ.get("ChocolateyInstall", r"C:\ProgramData\chocolatey")) / "lib"
-    if choco_lib.is_dir():
+    if sys.platform == "win32" and choco_lib.is_dir():
         for pkg_dir in sorted(choco_lib.iterdir()):
             if pkg_dir.is_dir() and not pkg_dir.name.startswith("."):
                 entries.append(ProgramEntry(name=pkg_dir.name, source="CLI (choco)", location=str(pkg_dir)))
@@ -348,10 +396,262 @@ def collect_cli_packages(home: pathlib.Path, appdata: pathlib.Path | None = None
     return sorted(entries, key=lambda p: (p.source.lower(), p.name.lower()))
 
 
-def collect_programs(home: pathlib.Path, include_store: bool = True, include_cli_tools: bool = False) -> list[ProgramEntry]:
-    programs = collect_registry_programs()
-    if include_store:
-        programs.extend(collect_store_programs())
+# ---------------------------------------------------------------------------
+# macOS & Linux Programs Collectors
+# ---------------------------------------------------------------------------
+
+def parse_macos_app_bundle(app_dir: pathlib.Path, source_label: str = "macOS App") -> ProgramEntry | None:
+    """Parse a macOS .app bundle using Info.plist."""
+    plist_path = app_dir / "Contents" / "Info.plist"
+    if not plist_path.is_file():
+        return ProgramEntry(name=app_dir.stem, source=source_label, location=str(app_dir))
+    try:
+        with plist_path.open("rb") as fh:
+            info = plistlib.load(fh)
+    except Exception:
+        return ProgramEntry(name=app_dir.stem, source=source_label, location=str(app_dir))
+
+    name = str(info.get("CFBundleDisplayName") or info.get("CFBundleName") or app_dir.stem).strip()
+    version = str(info.get("CFBundleShortVersionString") or info.get("CFBundleVersion") or "").strip()
+    bundle_id = str(info.get("CFBundleIdentifier") or "").strip()
+    icon_file = str(info.get("CFBundleIconFile") or info.get("CFBundleIconName") or "").strip()
+    icon_hint = ""
+    if icon_file:
+        res_dir = app_dir / "Contents" / "Resources"
+        for cand_name in (icon_file, f"{icon_file}.icns", f"{icon_file}.png"):
+            cand = res_dir / cand_name
+            if cand.is_file():
+                icon_hint = str(cand)
+                break
+    return ProgramEntry(
+        name=name,
+        version=version,
+        publisher=bundle_id,
+        source=source_label,
+        location=str(app_dir),
+        icon_hint=icon_hint,
+    )
+
+
+def _run_cmd_lines(cmd: list[str], timeout: int = 12) -> list[str]:
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, encoding="utf-8", errors="replace")
+        if proc.returncode != 0:
+            return []
+        return [line for line in proc.stdout.splitlines() if line.strip()]
+    except Exception:
+        return []
+
+
+def collect_homebrew_programs() -> list[ProgramEntry]:
+    brew_exe = shutil.which("brew")
+    if not brew_exe:
+        return []
+    entries: list[ProgramEntry] = []
+    for flag, label in (("--formula", "Homebrew Formula"), ("--cask", "Homebrew Cask")):
+        for line in _run_cmd_lines([brew_exe, "list", flag, "--versions"]):
+            parts = line.split()
+            if parts:
+                entries.append(ProgramEntry(name=parts[0], version=parts[-1] if len(parts) > 1 else "", source=label))
+    return entries
+
+
+def collect_macos_programs(home: pathlib.Path, include_system_packages: bool = False) -> list[ProgramEntry]:
+    entries: list[ProgramEntry] = []
+    seen_apps: set[str] = set()
+    app_roots = [
+        (pathlib.Path("/Applications"), "macOS App"),
+        (pathlib.Path("/System/Applications"), "macOS System App"),
+        (home / "Applications", "macOS User App"),
+    ]
+    for root, label in app_roots:
+        if not root.is_dir():
+            continue
+        for item in sorted(root.iterdir()):
+            if item.suffix == ".app" and item.is_dir():
+                entry = parse_macos_app_bundle(item, label)
+                if entry and entry.name.lower() not in seen_apps:
+                    seen_apps.add(entry.name.lower())
+                    entries.append(entry)
+    if include_system_packages or shutil.which("brew"):
+        entries.extend(collect_homebrew_programs())
+    return entries
+
+
+def parse_desktop_entry(path: pathlib.Path, source_label: str = "Linux Desktop App") -> ProgramEntry | None:
+    """Parse an XDG .desktop entry into a ProgramEntry."""
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+
+    in_main = False
+    fields: dict[str, str] = {}
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("["):
+            in_main = line == "[Desktop Entry]"
+            continue
+        if not in_main or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        fields.setdefault(key.strip(), val.strip())
+
+    if fields.get("NoDisplay", "").lower() == "true" or fields.get("Hidden", "").lower() == "true":
+        return None
+    if fields.get("Type", "Application") != "Application":
+        return None
+    name = fields.get("Name", "").strip()
+    if not name:
+        return None
+    return ProgramEntry(
+        name=name,
+        publisher=fields.get("Categories", "").split(";")[0] if fields.get("Categories") else "",
+        source=source_label,
+        location=str(path),
+        icon_hint=fields.get("Icon", "").strip(),
+    )
+
+
+def collect_linux_desktop_apps(home: pathlib.Path) -> list[ProgramEntry]:
+    data_dirs = [
+        (pathlib.Path("/usr/share/applications"), "Linux Desktop App"),
+        (pathlib.Path("/usr/local/share/applications"), "Linux Desktop App"),
+        (home / ".local" / "share" / "applications", "Linux User App"),
+        (pathlib.Path("/var/lib/flatpak/exports/share/applications"), "Flatpak Desktop"),
+        (home / ".local" / "share" / "flatpak" / "exports" / "share" / "applications", "Flatpak Desktop"),
+        (pathlib.Path("/var/lib/snapd/desktop/applications"), "Snap Desktop"),
+    ]
+    dedup: dict[str, ProgramEntry] = {}
+    for app_dir, label in data_dirs:
+        if not app_dir.is_dir():
+            continue
+        for desktop_file in sorted(app_dir.glob("*.desktop")):
+            entry = parse_desktop_entry(desktop_file, label)
+            if entry:
+                dedup.setdefault(entry.name.lower(), entry)
+    return list(dedup.values())
+
+
+def parse_distro_packages_output(tool: str, text: str) -> list[ProgramEntry]:
+    """Parse output from common Linux distro package managers (dpkg-query, rpm, pacman, apk, xbps-query)."""
+    entries: list[ProgramEntry] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if tool in {"dpkg-query", "rpm"}:
+            parts = line.split("\t")
+            entries.append(ProgramEntry(
+                name=parts[0].strip(),
+                version=parts[1].strip() if len(parts) > 1 else "",
+                publisher=parts[2].strip() if len(parts) > 2 else "",
+                source=f"Linux ({tool})",
+            ))
+        elif tool == "pacman":
+            parts = line.split(None, 1)
+            entries.append(ProgramEntry(name=parts[0], version=parts[1] if len(parts) > 1 else "", source="Linux (pacman)"))
+        elif tool == "apk":
+            m = re.match(r"^(.+?)-(\d[^-]*-r\d+)$", line)
+            name, ver = (m.group(1), m.group(2)) if m else (line, "")
+            entries.append(ProgramEntry(name=name, version=ver, source="Linux (apk)"))
+        elif tool == "xbps-query":
+            parts = line.split()
+            pkg_full = parts[1] if len(parts) > 1 else parts[0]
+            m = re.match(r"^(.+)-([^-]+)$", pkg_full)
+            name, ver = (m.group(1), m.group(2)) if m else (pkg_full, "")
+            entries.append(ProgramEntry(name=name, version=ver, source="Linux (xbps)"))
+    return entries
+
+
+def collect_linux_programs(home: pathlib.Path, include_system_packages: bool = False) -> list[ProgramEntry]:
+    entries = collect_linux_desktop_apps(home)
+    existing_names = {e.name.lower() for e in entries}
+
+    flatpak_exe = shutil.which("flatpak")
+    if flatpak_exe:
+        for line in _run_cmd_lines([flatpak_exe, "list", "--app", "--columns=name,application,version"]):
+            parts = line.split("\t")
+            name = parts[0].strip()
+            if name and name.lower() not in existing_names:
+                existing_names.add(name.lower())
+                entries.append(ProgramEntry(
+                    name=name,
+                    version=parts[2].strip() if len(parts) > 2 else "",
+                    publisher=parts[1].strip() if len(parts) > 1 else "",
+                    source="Flatpak",
+                ))
+
+    snap_exe = shutil.which("snap")
+    if snap_exe:
+        for line in _run_cmd_lines([snap_exe, "list"])[1:]:
+            parts = line.split()
+            if parts and parts[0].lower() not in existing_names:
+                existing_names.add(parts[0].lower())
+                entries.append(ProgramEntry(
+                    name=parts[0],
+                    version=parts[1] if len(parts) > 1 else "",
+                    publisher=parts[4] if len(parts) > 4 else "",
+                    source="Snap",
+                ))
+
+    for ai_dir in (home / "Applications", home / ".local" / "bin"):
+        if ai_dir.is_dir():
+            for p in sorted(ai_dir.glob("*.AppImage")):
+                entries.append(ProgramEntry(name=p.stem, source="AppImage", location=str(p)))
+
+    if shutil.which("brew"):
+        entries.extend(collect_homebrew_programs())
+
+    if include_system_packages:
+        distro_cmds = [
+            ("dpkg-query", ["dpkg-query", "-W", "-f=${Package}\t${Version}\t${Maintainer}\n"]),
+            ("rpm", ["rpm", "-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\t%{VENDOR}\n"]),
+            ("pacman", ["pacman", "-Q"]),
+            ("apk", ["apk", "info", "-v"]),
+            ("xbps-query", ["xbps-query", "-l"]),
+        ]
+        for tool, cmd in distro_cmds:
+            exe = shutil.which(tool)
+            if exe:
+                lines = _run_cmd_lines([exe, *cmd[1:]], timeout=20)
+                if lines:
+                    entries.extend(parse_distro_packages_output(tool, "\n".join(lines)))
+
+        gentoo_db = pathlib.Path("/var/db/pkg")
+        if gentoo_db.is_dir():
+            for cat in sorted(gentoo_db.iterdir()):
+                if cat.is_dir():
+                    for pkg in sorted(cat.iterdir()):
+                        if pkg.is_dir():
+                            entries.append(ProgramEntry(name=f"{cat.name}/{pkg.name}", source="Linux (portage)", location=str(pkg)))
+
+        nix_exe = shutil.which("nix-env")
+        if nix_exe:
+            for line in _run_cmd_lines([nix_exe, "-q"]):
+                entries.append(ProgramEntry(name=line.strip(), source="Linux (nix)"))
+
+    return entries
+
+
+def collect_programs(
+    home: pathlib.Path,
+    include_store: bool = True,
+    include_cli_tools: bool = False,
+    include_system_packages: bool = False,
+) -> list[ProgramEntry]:
+    programs: list[ProgramEntry] = []
+    if sys.platform == "win32":
+        programs.extend(collect_registry_programs())
+        if include_store:
+            programs.extend(collect_store_programs())
+    elif sys.platform == "darwin":
+        programs.extend(collect_macos_programs(home, include_system_packages=include_system_packages))
+    else:
+        programs.extend(collect_linux_programs(home, include_system_packages=include_system_packages))
+
     if include_cli_tools:
         programs.extend(collect_cli_packages(home))
     return sorted(programs, key=lambda p: (p.name.lower(), p.source.lower()))
@@ -580,8 +880,93 @@ $out | ConvertTo-Json -Compress
         return {}
 
 
-def populate_program_icons(programs: list[ProgramEntry]) -> None:
-    """Populate icon_data_uri on ProgramEntry items using Store logos or PE/ICO extraction."""
+def _extract_macos_icns_uri(icns_path: pathlib.Path) -> str:
+    sips = shutil.which("sips")
+    if not sips or not icns_path.is_file():
+        return ""
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
+            tmp_path = pathlib.Path(tmp.name)
+        proc = subprocess.run(
+            [sips, "-s", "format", "png", "-z", "32", "32", str(icns_path), "--out", str(tmp_path)],
+            capture_output=True,
+            timeout=5,
+        )
+        if proc.returncode == 0 and tmp_path.is_file():
+            return _file_to_data_uri(tmp_path)
+    except Exception:
+        return ""
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+    return ""
+
+
+def resolve_linux_icon_file(icon_hint: str, home: pathlib.Path | None = None) -> pathlib.Path | None:
+    """Resolve an XDG Desktop Icon= value (path or theme icon name) to a .svg/.png file."""
+    hint = (icon_hint or "").strip()
+    if not hint:
+        return None
+    direct = pathlib.Path(hint)
+    if direct.is_absolute() and direct.is_file():
+        return direct if direct.suffix.lower() in {".png", ".svg", ".jpg", ".jpeg", ".ico"} else None
+
+    home_dir = home or pathlib.Path.home()
+    icon_roots = [
+        home_dir / ".local" / "share" / "icons",
+        pathlib.Path("/var/lib/flatpak/exports/share/icons"),
+        home_dir / ".local" / "share" / "flatpak" / "exports" / "share" / "icons",
+        pathlib.Path("/usr/share/icons"),
+        pathlib.Path("/usr/share/pixmaps"),
+        pathlib.Path("/var/lib/snapd/desktop/icons"),
+    ]
+    preferred_subdirs = [
+        "hicolor/scalable/apps",
+        "hicolor/48x48/apps",
+        "hicolor/64x64/apps",
+        "hicolor/32x32/apps",
+        "hicolor/128x128/apps",
+        "",
+    ]
+    exts = (".svg", ".png")
+    for root in icon_roots:
+        if not root.is_dir():
+            continue
+        for sub in preferred_subdirs:
+            base = root / sub if sub else root
+            if not base.is_dir():
+                continue
+            for ext in exts:
+                cand = base / (hint if hint.endswith(ext) else f"{hint}{ext}")
+                if cand.is_file():
+                    return cand
+    return None
+
+
+def populate_program_icons(programs: list[ProgramEntry], home: pathlib.Path | None = None) -> None:
+    """Populate icon_data_uri on ProgramEntry items across Windows, macOS, and Linux."""
+    if sys.platform == "darwin":
+        for prog in programs:
+            if prog.icon_data_uri or not prog.icon_hint:
+                continue
+            p = pathlib.Path(prog.icon_hint)
+            if p.suffix.lower() == ".icns":
+                prog.icon_data_uri = _extract_macos_icns_uri(p)
+            else:
+                prog.icon_data_uri = _file_to_data_uri(p)
+        return
+
+    if sys.platform != "win32":
+        for prog in programs:
+            if prog.icon_data_uri or not prog.icon_hint:
+                continue
+            icon_file = resolve_linux_icon_file(prog.icon_hint, home=home)
+            if icon_file is not None:
+                prog.icon_data_uri = _file_to_data_uri(icon_file)
+        return
+
     pe_targets: list[tuple[str, int]] = []
     prog_targets: dict[int, tuple[str, int]] = {}
 
@@ -945,7 +1330,6 @@ def collect_mcps(
     workspace: pathlib.Path | None = None,
     appdata: pathlib.Path | None = None,
 ) -> list[McpEntry]:
-    resolved_appdata = _resolve_appdata(home, appdata)
     candidates: list[tuple[pathlib.Path, str]] = [
         (home / ".gemini" / "antigravity-cli" / "mcp_config.json", "antigravity-cli"),
         (home / ".gemini" / "antigravity" / "mcp_config.json", "antigravity-ide"),
@@ -960,13 +1344,17 @@ def collect_mcps(
         (home / ".codeium" / "windsurf" / "mcp_config.json", "windsurf"),
         (home / ".config" / "opencode" / "opencode.json", "opencode"),
     ]
-    if resolved_appdata:
+    for platform_tag, cfg_dir in _resolve_user_config_dirs(home, appdata):
+        suffix = "" if platform_tag == "appdata" else f"-{platform_tag}"
         candidates.extend([
-            (resolved_appdata / "Claude" / "claude_desktop_config.json", "claude-desktop"),
-            (resolved_appdata / "Code" / "User" / "mcp.json", "vscode"),
-            (resolved_appdata / "Code" / "User" / "settings.json", "vscode"),
-            (resolved_appdata / "Cursor" / "User" / "mcp.json", "cursor-appdata"),
-            (resolved_appdata / "Windsurf" / "mcp_config.json", "windsurf-appdata"),
+            (cfg_dir / "Claude" / "claude_desktop_config.json", "claude-desktop"),
+            (cfg_dir / "claude" / "claude_desktop_config.json", "claude-desktop"),
+            (cfg_dir / "Code" / "User" / "mcp.json", "vscode"),
+            (cfg_dir / "Code" / "User" / "settings.json", "vscode"),
+            (cfg_dir / "Code - OSS" / "User" / "mcp.json", "vscode-oss"),
+            (cfg_dir / "VSCodium" / "User" / "mcp.json", "vscodium"),
+            (cfg_dir / "Cursor" / "User" / "mcp.json", f"cursor{suffix or '-appdata'}"),
+            (cfg_dir / "Windsurf" / "mcp_config.json", f"windsurf{suffix or '-appdata'}"),
         ])
 
     mcps: list[McpEntry] = []
@@ -2114,7 +2502,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--cli-tools",
         action="store_true",
-        help="Also include global CLI packages (cargo, scoop, npm -g, bun -g, uv, choco).",
+        help="Also include global CLI packages (cargo, scoop, npm -g, bun -g, uv, pipx, choco).",
+    )
+    parser.add_argument(
+        "--system-packages",
+        action="store_true",
+        help="On Linux/macOS, also include distro/system packages (dpkg, rpm, pacman, apk, xbps, portage, nix).",
     )
     parser.add_argument("--no-builtin-skills", action="store_true", help="Exclude built-in/system agent skills.")
     parser.add_argument(
@@ -2162,11 +2555,16 @@ def main(argv: list[str] | None = None) -> int:
     if "programs" in sections:
         programs = [
             p
-            for p in collect_programs(home, include_store=not args.no_store, include_cli_tools=args.cli_tools)
+            for p in collect_programs(
+                home,
+                include_store=not args.no_store,
+                include_cli_tools=args.cli_tools,
+                include_system_packages=args.system_packages,
+            )
             if _matches_filter(q, p.name, p.publisher, p.source, p.location)
         ]
         if (args.format == "html" or args.bundle_dir) and programs:
-            populate_program_icons(programs)
+            populate_program_icons(programs, home=home)
 
     skills: list[SkillEntry] = []
     if "skills" in sections:

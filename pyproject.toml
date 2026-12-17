@@ -5,11 +5,14 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "pc-inventory"
 version = "0.1.0"
-description = "Zero-dependency Windows CLI tool to list and export installed programs (with icons), AI agent skills, and MCP servers."
+description = "Zero-dependency cross-platform CLI tool (Windows, macOS, Linux) to list and export installed programs (with icons), AI agent skills, and MCP servers."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 dependencies = []
+
+[tool.setuptools]
+py-modules = ["pc_inventory"]
 
 [project.scripts]
 pc-inventory = "pc_inventory:main"

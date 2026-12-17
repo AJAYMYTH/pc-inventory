@@ -1,56 +1,70 @@
-# PC Inventory Tool
+# PC Inventory Tool (`pc-inventory`)
 
-A zero-dependency Python CLI tool for Windows that lists and exports:
-1. **Installed Programs** (Windows Uninstall Registry + Microsoft Store apps + optional global CLI packages, with real extracted icons in HTML mode)
+A zero-dependency Python CLI tool for **Windows, macOS, and Linux** that lists and exports:
+1. **Installed Programs**
+   - **Windows:** Uninstall Registry (`HKLM`/`HKCU`), Microsoft Store (`Appx`), and `.exe`/`.ico`/Store icons in HTML mode
+   - **macOS:** `.app` bundles (`/Applications`, `/System/Applications`, `~/Applications`) with `Info.plist` metadata + `.icns`/`.png` icons via `sips`, plus Homebrew formulas/casks
+   - **Linux (all distros):** XDG `.desktop` apps + theme icons, Flatpak, Snap, AppImage, Homebrew, plus optional `--system-packages` for `dpkg` (Debian/Ubuntu/Mint), `rpm` (Fedora/RHEL/openSUSE), `pacman` (Arch/Manjaro), `apk` (Alpine), `xbps-query` (Void), `portage` (Gentoo), and `nix-env` (NixOS)
+   - **Global CLI tools (`--cli-tools`):** `cargo`, `npm -g`, `bun -g`, `uv`, `pipx`, `scoop`, `choco`
 2. **Installed Skills** across AI coding agents, active plugins, built-ins, and optional workspace directories (`.agents`, Antigravity/Gemini, Claude Code, Codex, Cursor, Copilot, OpenCode, Junie, MiniMax)
-3. **Configured MCP Servers** across AI agents, IDEs, desktop clients, and enabled plugins (JSON and TOML configs, with secret values redacted)
+3. **Configured MCP Servers** across AI agents, IDEs, desktop clients (Windows `%APPDATA%`, macOS `~/Library/Application Support`, Linux `~/.config`), and enabled plugins (with secret values redacted)
 
 ## Quick Start
 
-```powershell
+```bash
 # Full inventory (table format)
-python pc_inventory.py
+python3 pc_inventory.py
 
-# Or via the Windows batch wrapper
+# Or install globally as a CLI command (zero external deps)
+pip install .
+pc-inventory
+```
+
+On Windows PowerShell / Command Prompt:
+```powershell
+python pc_inventory.py
 .\pc-inventory.cmd
 ```
 
 ## Export Formats
 
-```powershell
+```bash
 # Bundle all 4 formats (.html, .json, .csv, .md) into ./exports
-python pc_inventory.py --cli-tools --bundle-dir exports
+python3 pc_inventory.py --cli-tools --bundle-dir exports
 
 # Single-format exports
-python pc_inventory.py --cli-tools --format html --out exports\pc-inventory.html
-python pc_inventory.py --cli-tools --format markdown --out exports\pc-inventory.md
-python pc_inventory.py --cli-tools --format json --out exports\pc-inventory.json
-python pc_inventory.py --cli-tools --format csv --out exports\pc-inventory.csv
+python3 pc_inventory.py --cli-tools --format html --out exports/pc-inventory.html
+python3 pc_inventory.py --cli-tools --format markdown --out exports/pc-inventory.md
+python3 pc_inventory.py --cli-tools --format json --out exports/pc-inventory.json
+python3 pc_inventory.py --cli-tools --format csv --out exports/pc-inventory.csv
 ```
 
 ## Common Options
 
-```powershell
-# List only skills and MCPs (skips programs)
-python pc_inventory.py --only skills,mcps
+```bash
+# Include Linux/macOS distro packages (dpkg, rpm, pacman, apk, xbps, portage, nix)
+python3 pc_inventory.py --system-packages
+
+# List only skills and MCPs
+python3 pc_inventory.py --only skills,mcps
 
 # Filter by keyword
-python pc_inventory.py --filter cloudflare
+python3 pc_inventory.py --filter cloudflare
 
-# Skip Microsoft Store apps or built-in agent skills
-python pc_inventory.py --no-store --no-builtin-skills
+# Skip Microsoft Store apps (Windows) or built-in agent skills
+python3 pc_inventory.py --no-store --no-builtin-skills
 
 # Show every per-agent skill installation separately
-python pc_inventory.py --only skills --flat-skills
+python3 pc_inventory.py --only skills --flat-skills
 
 # Include project-local skills and MCP configs from a workspace
-python pc_inventory.py --workspace C:\path\to\project
+python3 pc_inventory.py --workspace /path/to/project
 ```
 
 ## Testing
 
-```powershell
-python -m unittest discover -s tests -v
+```bash
+python3 -m unittest discover -s tests -v
 ```
 
 ## Security & Privacy
